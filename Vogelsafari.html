@@ -2,8 +2,8 @@
 <html lang="de">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-<title>Vogel-Safari V5.3 – Bestimmungsspiel</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>Vogel-Safari V5.4 – Bestimmungsspiel</title>
 <style>
   :root{
     --ui:#172318;
@@ -251,6 +251,15 @@
     #questionText,#quizPrompt{font-size:clamp(16px,2.4vw,24px);margin:4px 0 7px}
     .answer,.quizAnswer{padding:7px;font-size:14px;min-height:38px}
     #answers,#quizAnswers{gap:6px}
+  }
+
+  /* Never hand any touch gesture inside the game to Safari.
+     Dialog scrolling is handled explicitly by the game's touch input. */
+  html,body,#game,#game *{
+    touch-action:none !important;
+    -webkit-touch-callout:none;
+    -webkit-user-select:none;
+    user-select:none;
   }
 </style>
 </head>
@@ -1324,20 +1333,27 @@ function pressB(){
   else if(mode==='gameover')restartGame();
 }
 
-// Use one action per tap. Pointer-up works even when Safari suppresses the
-// synthetic click after a double tap; scrolling/cancelled touches do not act.
+// Touch input is handled separately by the non-passive touch router below.
+// Pointer events still handle mouse and external trackpads.
+const touchActions=new WeakMap();
+function nativeTouchPointer(e){
+  const iPadOS=(navigator.platform==='MacIntel' && navigator.maxTouchPoints>1) ||
+    /iPad|iPhone|iPod/i.test(navigator.userAgent||'');
+  return e.pointerType==='touch' || (e.pointerType==='pen' && iPadOS);
+}
 function bindTap(el,action){
+  touchActions.set(el,action);
   let active=null;
   el.addEventListener('pointerdown',e=>{
-    if(e.button!==0||active)return;
+    if(nativeTouchPointer(e)||e.button!==0||active)return;
     active={id:e.pointerId,x:e.clientX,y:e.clientY,moved:false};
     try{el.setPointerCapture(e.pointerId);}catch{}
   });
   el.addEventListener('pointermove',e=>{
-    if(active?.id===e.pointerId && Math.hypot(e.clientX-active.x,e.clientY-active.y)>10)active.moved=true;
+    if(!nativeTouchPointer(e) && active?.id===e.pointerId && Math.hypot(e.clientX-active.x,e.clientY-active.y)>10)active.moved=true;
   });
   el.addEventListener('pointerup',e=>{
-    if(active?.id!==e.pointerId)return;
+    if(nativeTouchPointer(e)||active?.id!==e.pointerId)return;
     const r=el.getBoundingClientRect(),tap=!active.moved&&e.clientX>=r.left&&e.clientX<=r.right&&e.clientY>=r.top&&e.clientY<=r.bottom;
     active=null;
     if(tap){e.preventDefault();action();}
@@ -1346,7 +1362,10 @@ function bindTap(el,action){
   el.addEventListener('pointercancel',cancel);
   el.addEventListener('lostpointercapture',cancel);
   // Keyboard activation and assistive technologies still use click.
-  el.addEventListener('click',e=>{e.preventDefault();if(e.detail===0)action();});
+  el.addEventListener('click',e=>{
+    e.preventDefault();
+    if(e.detail===0 && e.pointerType!=='touch' && !e.sourceCapabilities?.firesTouchEvents)action();
+  });
 }
 bindTap(document.getElementById('btnA'),pressA);
 bindTap(document.getElementById('btnB'),pressB);
@@ -1385,12 +1404,12 @@ function updateStick(e){
   }
 }
 stick.addEventListener('pointerdown',e=>{
-  if(e.button!==0||stickPointer!==null)return;
+  if(nativeTouchPointer(e)||e.button!==0||stickPointer!==null)return;
   e.preventDefault();stickPointer=e.pointerId;
   try{stick.setPointerCapture(e.pointerId);}catch{}
   updateStick(e);
 });
-stick.addEventListener('pointermove',e=>{if(e.pointerId===stickPointer)updateStick(e)});
+stick.addEventListener('pointermove',e=>{if(!nativeTouchPointer(e)&&e.pointerId===stickPointer)updateStick(e)});
 function releaseStick(e){
   if(e.pointerId!==stickPointer)return;
   if(mode==='encounter'){
@@ -1404,35 +1423,113 @@ function releaseStick(e){
 function resetStick(){
   const id=stickPointer;stickPointer=null;
   input={x:0,y:0,mag:0};knob.style.transform='translate(0,0)';
-  if(id!==null){try{if(stick.hasPointerCapture(id))stick.releasePointerCapture(id);}catch{}}
+  if(typeof id==='number'){try{if(stick.hasPointerCapture(id))stick.releasePointerCapture(id);}catch{}}
 }
 stick.addEventListener('pointerup',releaseStick);
 stick.addEventListener('pointercancel',e=>{if(e.pointerId===stickPointer)resetStick();});
 stick.addEventListener('lostpointercapture',e=>{if(e.pointerId===stickPointer)resetStick();});
-function resetInput(){keys={};resetStick();}
+function resetInput(){keys={};resetStick();activeTouches.clear();}
 addEventListener('blur',resetInput);
 addEventListener('orientationchange',resetInput);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)resetInput();});
 
-// Safari may ignore the viewport's user-scalable setting. Block its
-// proprietary pinch events and multi-touch movement, not individual taps.
-// Two controls can still be pressed at the same time (stick + A/B).
+// iPadOS/Safari: cancelling only the second touchend is too late on some
+// devices. Cancel every native touch gesture at the very beginning, then
+// process each finger ourselves. This also keeps two-finger game controls.
 function preventGesture(e){if(e.cancelable)e.preventDefault();}
-for(const name of ['gesturestart','gesturechange','gestureend']){
-  document.addEventListener(name,preventGesture,{passive:false});
+const activeTouches=new Map();
+const touchOptions={capture:true,passive:false};
+
+function scrollParents(target){
+  const scrolls=[];
+  let node=target instanceof Element?target:target?.parentElement;
+  while(node && node!==game){
+    const css=getComputedStyle(node);
+    if((css.overflowY==='auto'||css.overflowY==='scroll') &&
+       node.scrollHeight>node.clientHeight+1) scrolls.push(node);
+    node=node.parentElement;
+  }
+  return scrolls;
 }
-document.addEventListener('touchmove',e=>{
-  if(e.touches.length>1)preventGesture(e);
-},{passive:false});
-let lastTap=null;
-document.addEventListener('touchend',e=>{
-  // Native Safari double-tap zoom fallback. Pointer-up already handled buttons.
-  if(e.touches.length||e.changedTouches.length!==1){lastTap=null;return;}
-  const t=e.changedTouches[0],now=Date.now();
-  if(lastTap && now-lastTap.time<320 && Math.hypot(t.clientX-lastTap.x,t.clientY-lastTap.y)<30){
-    preventGesture(e);lastTap=null;
-  }else lastTap={time:now,x:t.clientX,y:t.clientY};
-},{passive:false});
+function scrollTouch(parents,delta){
+  // If an inner text pane reaches its limit, allow its outer pane to scroll.
+  for(const node of parents){
+    if(!node.isConnected) continue;
+    const before=node.scrollTop;
+    node.scrollTop=before+delta;
+    delta-=node.scrollTop-before;
+    if(Math.abs(delta)<.5)break;
+  }
+}
+function beginTouches(e){
+  preventGesture(e);
+  for(const t of e.changedTouches){
+    const target=t.target;
+    if(!target||!game.contains(target))continue;
+    const token='touch:'+t.identifier;
+    const record={token,x:t.clientX,y:t.clientY,lastY:t.clientY,moved:false,
+      button:null,action:null,scrolls:[],kind:'tap'};
+    if(stick.contains(target)&&stickPointer===null){
+      record.kind='stick';stickPointer=token;updateStick(t);
+    }else{
+      const button=target.closest?.('button');
+      if(button&&touchActions.has(button)){
+        record.button=button;record.action=touchActions.get(button);
+      }
+      record.scrolls=scrollParents(target);
+    }
+    activeTouches.set(t.identifier,record);
+  }
+}
+function moveTouches(e){
+  preventGesture(e);
+  for(const t of e.changedTouches){
+    const r=activeTouches.get(t.identifier);if(!r)continue;
+    if(r.kind==='stick'){
+      if(stickPointer===r.token)updateStick(t);
+    }else{
+      const dx=t.clientX-r.x,dy=t.clientY-r.y;
+      if(!r.moved&&Math.hypot(dx,dy)>10){
+        r.moved=true;
+        scrollTouch(r.scrolls,r.y-t.clientY);
+      }else if(r.moved){
+        scrollTouch(r.scrolls,r.lastY-t.clientY);
+      }
+    }
+    r.lastY=t.clientY;
+  }
+}
+function finishTouches(e,cancelled=false){
+  preventGesture(e);
+  for(const t of e.changedTouches){
+    const r=activeTouches.get(t.identifier);if(!r)continue;
+    activeTouches.delete(t.identifier);
+    if(r.kind==='stick'){
+      if(stickPointer===r.token){
+        if(cancelled)resetStick();
+        else releaseStick({pointerId:r.token});
+      }
+      continue;
+    }
+    if(cancelled||r.moved||Math.hypot(t.clientX-r.x,t.clientY-r.y)>10||
+       !r.button?.isConnected||!r.action)continue;
+    const b=r.button.getBoundingClientRect();
+    if(b.width>0&&b.height>0&&t.clientX>=b.left&&t.clientX<=b.right&&
+       t.clientY>=b.top&&t.clientY<=b.bottom){
+      // Genuine touch tap: invoke the registered game action exactly once.
+      r.action();
+    }
+  }
+}
+
+document.addEventListener('touchstart',beginTouches,touchOptions);
+document.addEventListener('touchmove',moveTouches,touchOptions);
+document.addEventListener('touchend',e=>finishTouches(e),touchOptions);
+document.addEventListener('touchcancel',e=>finishTouches(e,true),touchOptions);
+
+for(const name of ['gesturestart','gesturechange','gestureend','dblclick']){
+  document.addEventListener(name,preventGesture,touchOptions);
+}
 addEventListener('contextmenu',preventGesture);
 addEventListener('dragstart',preventGesture);
 </script>
